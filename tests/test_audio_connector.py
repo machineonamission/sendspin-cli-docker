@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
+
+from aiosendspin.client import AudioFormat, PCMFormat
+from aiosendspin.models.types import AudioCodec
 
 import sendspin.audio_connector as audio_connector
 from sendspin.audio_connector import AudioStreamHandler
@@ -110,6 +115,8 @@ class _FakeClient:
 
 
 class _FakeHookController:
+    reads_device_state = False
+
     def __init__(self, settings: ClientSettings) -> None:
         self.settings = settings
         self.calls: list[tuple[int, bool]] = []
@@ -166,7 +173,7 @@ def test_audio_worker_restarts_on_stream_start_after_disconnect(monkeypatch) -> 
         assert restarted_worker.volume == 37
         assert restarted_worker.muted is True
 
-        handler._on_audio_chunk(123_456, b"payload", fmt)
+        handler._on_audio_chunk(123_456, b"payload", fmt, 0)
 
         assert restarted_worker.submitted == [(123_456, b"payload", fmt)]
 
@@ -260,10 +267,152 @@ def test_external_volume_controller_updates_logical_volume(tmp_path) -> None:
         handler.set_volume(41, muted=False)
         await asyncio.sleep(0)
 
-        assert controller.calls == [(41, False)]
+        assert controller.calls == [(22, True), (41, False)]
         assert handler.volume == 41
         assert handler.muted is False
         assert changes == [(41, False)]
+
+    asyncio.run(exercise())
+
+
+class _ScaledController:
+    reads_device_state = True
+
+    def __init__(self, volume: int = 0, muted: bool = False) -> None:
+        self.state = (volume, muted)
+        self.calls: list[tuple[int, bool]] = []
+        self.callback: object = None
+
+    async def set_state(self, volume: int, *, muted: bool) -> None:
+        self.calls.append((volume, muted))
+        self.state = (volume, muted)
+
+    async def get_state(self) -> tuple[int, bool]:
+        return self.state
+
+    async def start_monitoring(self, callback: object) -> None:
+        self.callback = callback
+
+    async def stop_monitoring(self) -> None:
+        return
+
+
+def _device() -> SimpleNamespace:
+    return SimpleNamespace(index=0, name="Fake Device")
+
+
+def test_software_volume_is_scaled_by_max_volume(monkeypatch) -> None:
+    monkeypatch.setattr(audio_connector, "_AudioSyncWorker", _FakeWorker)
+    _FakeWorker.instances.clear()
+
+    async def exercise() -> None:
+        changes: list[tuple[int, bool]] = []
+        handler = AudioStreamHandler(
+            audio_device=_device(),
+            volume=50,
+            max_volume=60,
+            on_volume_change=lambda v, m: changes.append((v, m)),
+        )
+        handler.attach_client(_FakeClient())
+        worker = _FakeWorker.instances[0]
+
+        # Initial worker volume is scaled; server-visible volume is not.
+        assert worker.volume == 30
+        assert handler.volume == 50
+
+        handler.set_volume(100, muted=False)
+        assert worker.volume == 60
+        assert handler.volume == 100
+        assert changes == [(100, False)]
+
+        handler.set_volume(0, muted=True)
+        assert worker.volume == 0
+        assert handler.volume == 0
+
+    asyncio.run(exercise())
+
+
+def test_external_controller_set_and_readback_are_scaled() -> None:
+    async def exercise() -> None:
+        controller = _ScaledController(volume=30)
+        changes: list[tuple[int, bool]] = []
+        handler = AudioStreamHandler(
+            audio_device=_device(),
+            max_volume=60,
+            on_volume_change=lambda v, m: changes.append((v, m)),
+            volume_controller=controller,
+        )
+
+        # Output 30 at max 60 is logical 50.
+        await handler.read_initial_volume()
+        assert handler.volume == 50
+
+        # Logical command is scaled down for the output; logical state stays as sent.
+        handler.set_volume(100, muted=False)
+        await asyncio.sleep(0)
+        assert controller.calls == [(60, False)]
+        assert handler.volume == 100
+
+        handler.set_volume(50, muted=True)
+        await asyncio.sleep(0)
+        assert controller.calls[-1] == (30, True)
+        assert handler.volume == 50
+        assert handler.muted is True
+
+        # The controller reporting back our own change keeps the volume the server set.
+        await handler.start_volume_monitor()
+        handler.set_volume(51, muted=False)
+        await asyncio.sleep(0)
+        assert controller.calls[-1] == (31, False)
+        controller.callback(31, False)  # type: ignore[operator]
+        assert handler.volume == 51
+        assert changes[-1] == (51, False)
+
+        # External output change is scaled back up to logical volume.
+        controller.callback(15, False)  # type: ignore[operator]
+        assert handler.volume == 25
+        assert handler.muted is False
+        assert changes[-1] == (25, False)
+
+    asyncio.run(exercise())
+
+
+def test_max_volume_boundary_values() -> None:
+    async def exercise() -> None:
+        # Output above the maximum is clamped on startup and reported as logical 100.
+        controller = _ScaledController(volume=90)
+        handler = AudioStreamHandler(
+            audio_device=_device(), max_volume=60, volume_controller=controller
+        )
+        await handler.read_initial_volume()
+        await asyncio.sleep(0)
+        assert controller.calls == [(60, False)]
+        assert handler.volume == 100
+
+        # Output above the maximum is never reported above 100.
+        await handler.start_volume_monitor()
+        controller.callback(100, False)  # type: ignore[operator]
+        assert handler.volume == 100
+
+    asyncio.run(exercise())
+
+
+def test_startup_does_not_write_controller_that_reads_device_state(tmp_path) -> None:
+    class _DeviceController(_FakeHookController):
+        reads_device_state = True
+
+    async def exercise() -> None:
+        settings = ClientSettings(_settings_file=tmp_path / "settings.json", player_volume=22)
+        controller = _DeviceController(settings)
+        handler = AudioStreamHandler(
+            audio_device=SimpleNamespace(index=0, name="Fake Device"),
+            volume_controller=controller,
+        )
+
+        await handler.read_initial_volume()
+        await asyncio.sleep(0)
+
+        assert controller.calls == []
 
     asyncio.run(exercise())
 
@@ -288,3 +437,218 @@ def test_stream_end_closes_stream_not_just_clears(monkeypatch) -> None:
 
     assert worker.stream_closed, "_on_stream_end must call close_stream(), not just clear()"
     assert not worker.cleared, "_on_stream_end must not call clear() separately"
+
+
+def test_external_volume_changes_apply_in_order_with_latest_last(tmp_path) -> None:
+    class _SlowFirstController(_FakeHookController):
+        def __init__(self, settings: ClientSettings) -> None:
+            super().__init__(settings)
+            self.release_first = asyncio.Event()
+            self.applied: list[int] = []
+
+        async def set_state(self, volume: int, *, muted: bool) -> None:
+            self.calls.append((volume, muted))
+            if len(self.calls) == 1:
+                await self.release_first.wait()
+            self.applied.append(volume)
+
+    async def exercise() -> None:
+        settings = ClientSettings(_settings_file=tmp_path / "settings.json")
+        controller = _SlowFirstController(settings)
+        handler = AudioStreamHandler(
+            audio_device=SimpleNamespace(index=0, name="Fake Device"),
+            volume_controller=controller,
+        )
+
+        handler.set_volume(30, muted=False)
+        handler.set_volume(40, muted=False)
+        handler.set_volume(50, muted=False)
+        controller.release_first.set()
+        await handler._external_volume_task
+
+        assert controller.applied == [30, 50]
+        assert handler.volume == 50
+
+    asyncio.run(exercise())
+
+
+def test_failed_external_volume_change_still_applies_newer_value(tmp_path) -> None:
+    class _FailFirstController(_FakeHookController):
+        def __init__(self, settings: ClientSettings) -> None:
+            super().__init__(settings)
+            self.release_first = asyncio.Event()
+
+        async def set_state(self, volume: int, *, muted: bool) -> None:
+            self.calls.append((volume, muted))
+            if len(self.calls) == 1:
+                await self.release_first.wait()
+                raise RuntimeError("hook failed")
+
+    async def exercise() -> None:
+        settings = ClientSettings(_settings_file=tmp_path / "settings.json")
+        controller = _FailFirstController(settings)
+        handler = AudioStreamHandler(
+            audio_device=SimpleNamespace(index=0, name="Fake Device"),
+            volume_controller=controller,
+        )
+
+        handler.set_volume(30, muted=False)
+        handler.set_volume(40, muted=False)
+        controller.release_first.set()
+        await handler._external_volume_task
+
+        assert controller.calls == [(30, False), (40, False)]
+        assert handler.volume == 40
+
+    asyncio.run(exercise())
+
+
+def test_shutdown_applies_queued_external_volume(tmp_path) -> None:
+    class _SlowFirstController(_FakeHookController):
+        def __init__(self, settings: ClientSettings) -> None:
+            super().__init__(settings)
+            self.release_first = asyncio.Event()
+
+        async def set_state(self, volume: int, *, muted: bool) -> None:
+            self.calls.append((volume, muted))
+            if len(self.calls) == 1:
+                await self.release_first.wait()
+
+    async def exercise() -> None:
+        settings = ClientSettings(_settings_file=tmp_path / "settings.json")
+        controller = _SlowFirstController(settings)
+        handler = AudioStreamHandler(
+            audio_device=SimpleNamespace(index=0, name="Fake Device"),
+            volume_controller=controller,
+        )
+
+        handler.set_volume(30, muted=False)
+        handler.set_volume(40, muted=False)
+        asyncio.get_running_loop().call_later(0.05, controller.release_first.set)
+        await handler.shutdown()
+
+        assert controller.calls == [(30, False), (40, False)]
+
+    asyncio.run(exercise())
+
+
+class _FakePlayer:
+    """Records format switches and submits, and drains only once allowed."""
+
+    def __init__(self, *_: object, **__: object) -> None:
+        self.events: list[tuple[str, object]] = []
+        self.queued = 0
+        self.started = False
+        self.requires_start = True
+        self.drain_allowed = threading.Event()
+        self.drain_allowed.set()
+        _FakePlayer.instance = self
+
+    def set_volume(self, volume: int, *, muted: bool) -> None:
+        return
+
+    def set_format(self, fmt: object, device: object) -> None:
+        self.events.append(("format", fmt))
+        self.queued = 0
+        self.started = False
+
+    def submit(self, server_timestamp_us: int, payload: bytes) -> None:
+        self.events.append(("submit", server_timestamp_us))
+        self.queued += 1
+
+    def start_output(self) -> None:
+        self.started = self.queued > 0
+
+    def is_drained(self) -> bool:
+        if self.queued == 0:
+            return True
+        return (self.started or not self.requires_start) and self.drain_allowed.is_set()
+
+    def clear(self) -> None:
+        self.queued = 0
+
+    def stop(self) -> None:
+        return
+
+
+def _pcm(sample_rate: int, codec: AudioCodec = AudioCodec.PCM) -> AudioFormat:
+    return AudioFormat(codec, PCMFormat(sample_rate, 2, 16))
+
+
+def _run_worker(
+    monkeypatch, chunks: list[tuple[int, AudioFormat]], expected_events: int, setup=None
+) -> list[tuple[str, object]]:
+    monkeypatch.setattr(audio_connector, "AudioPlayer", _FakePlayer)
+    worker = audio_connector._AudioSyncWorker(
+        audio_device=SimpleNamespace(device_id=None),
+        use_software_volume=False,
+        volume=100,
+        muted=False,
+    )
+    worker.start(lambda ts: ts, lambda ts: ts)
+    deadline = time.monotonic() + 2.0
+    while not hasattr(_FakePlayer, "instance") and time.monotonic() < deadline:
+        time.sleep(0.001)
+    player = _FakePlayer.instance
+    if setup is not None:
+        setup(player)
+    for timestamp, fmt in chunks:
+        worker.submit_chunk(timestamp, b"\x00" * 4, fmt)
+    if not player.drain_allowed.is_set():
+        # The queue empties once the drain has moved the last chunk to its pending list.
+        while not worker._queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        player.drain_allowed.set()
+    while len(player.events) < expected_events and time.monotonic() < deadline:
+        time.sleep(0.001)
+    asyncio.run(worker.stop())
+    del _FakePlayer.instance
+    return player.events
+
+
+def test_format_change_before_stream_start_plays_old_audio_out(monkeypatch) -> None:
+    events = _run_worker(monkeypatch, [(1, _pcm(44_100)), (2, _pcm(96_000))], 4)
+
+    assert events == [
+        ("format", _pcm(44_100)),
+        ("submit", 1),
+        ("format", _pcm(96_000)),
+        ("submit", 2),
+    ]
+
+
+def test_second_format_change_during_drain_uses_its_own_format(monkeypatch) -> None:
+    def hold_drain(player: _FakePlayer) -> None:
+        player.requires_start = False
+        player.drain_allowed.clear()
+
+    chunks = [(1, _pcm(44_100)), (2, _pcm(96_000)), (3, _pcm(48_000))]
+    events = _run_worker(monkeypatch, chunks, 6, setup=hold_drain)
+
+    assert events == [
+        ("format", _pcm(44_100)),
+        ("submit", 1),
+        ("format", _pcm(96_000)),
+        ("submit", 2),
+        ("format", _pcm(48_000)),
+        ("submit", 3),
+    ]
+
+
+def test_codec_only_change_keeps_stream_open(monkeypatch) -> None:
+    decoded: list[bytes] = []
+
+    class _FakeDecoder:
+        def __init__(self, fmt: AudioFormat) -> None:
+            return
+
+        def decode(self, payload: bytes) -> bytes:
+            decoded.append(payload)
+            return payload
+
+    monkeypatch.setattr(audio_connector, "FlacDecoder", _FakeDecoder)
+    chunks = [(1, _pcm(48_000)), (2, _pcm(48_000, AudioCodec.FLAC))]
+    events = _run_worker(monkeypatch, chunks, 3)
+
+    assert events == [("format", _pcm(48_000)), ("submit", 1), ("submit", 2)]
+    assert len(decoded) == 1

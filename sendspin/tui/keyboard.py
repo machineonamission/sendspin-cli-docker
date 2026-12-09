@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
@@ -20,6 +21,18 @@ if TYPE_CHECKING:
     from sendspin.tui.ui import SendspinUI
 
 logger = logging.getLogger(__name__)
+
+_SGR_LEFT_PRESS = re.compile(r"\x1b\[<0;(\d+);(\d+)M")
+
+
+def read_key() -> str:
+    """Read one key press, completing the mouse reports that readchar cuts short."""
+    key = readchar.readkey()
+    if key == "\x1b[<":
+        # Control sequences end with a byte from @ to ~.
+        while not "@" <= key[-1] <= "~":
+            key += readchar.readchar()
+    return key
 
 
 class CommandHandler:
@@ -91,6 +104,24 @@ class CommandHandler:
         if client is not None:
             await client.send_group_command(MediaCommand.MUTE, mute=muted)
 
+    async def seek_relative(self, offset_ms: int) -> None:
+        """Seek relative to the current position by a signed millisecond offset."""
+        if MediaCommand.SEEK_RELATIVE not in self._state.supported_commands:
+            return
+        client = self._get_client()
+        if client is not None:
+            await client.send_group_command(MediaCommand.SEEK_RELATIVE, offset_ms=offset_ms)
+
+    async def seek_absolute(self, position_ms: int) -> None:
+        """Seek to an absolute position, clamped to the server's seekable range."""
+        if MediaCommand.SEEK not in self._state.supported_commands:
+            return
+        if self._state.seek_max_ms is not None:
+            position_ms = min(position_ms, self._state.seek_max_ms)
+        client = self._get_client()
+        if client is not None:
+            await client.send_group_command(MediaCommand.SEEK, position_ms=position_ms)
+
     async def cycle_repeat(self) -> None:
         """Cycle repeat mode: OFF -> ALL -> ONE -> OFF."""
         _REPEAT_CYCLE: dict[RepeatMode | None, MediaCommand] = {
@@ -110,20 +141,16 @@ class CommandHandler:
             await self.send_media_command(MediaCommand.SHUFFLE)
 
     async def adjust_delay(self, delta: float) -> None:
-        """Adjust static delay by delta milliseconds."""
+        """Adjust output delay by delta milliseconds."""
         client = self._get_client()
         if client is None:
             return
-        old_delay = client.static_delay_ms
-        new_delay = max(0, min(5000, old_delay + delta))
-        client.set_static_delay_ms(new_delay)
-        actual_delta_us = int((client.static_delay_ms - old_delay) * 1000)
-        if actual_delta_us != 0:
-            self._audio_handler.notify_delay_change(actual_delta_us)
-        self._ui.set_delay(client.static_delay_ms)
-        self._settings.update(static_delay_ms=client.static_delay_ms)
+        new_delay = max(0, min(5000, client.output_delay_ms + delta))
+        client.set_output_delay_ms(new_delay)
+        self._ui.set_delay(client.output_delay_ms)
+        self._settings.update(output_delay_ms=client.output_delay_ms)
         if self._on_delay_changed is not None:
-            self._on_delay_changed(client.static_delay_ms)
+            self._on_delay_changed(client.output_delay_ms)
         self._audio_handler.send_player_volume()
 
     def close_server_selector(self) -> None:
@@ -155,7 +182,7 @@ async def keyboard_loop(
         on_server_selected: Async callback when a server is selected.
         request_shutdown: Callback to request application shutdown.
         on_toggle_visualizer: Async callback to toggle the visualizer.
-        on_delay_changed: Optional callback invoked with the new static delay
+        on_delay_changed: Optional callback invoked with the new output delay
             (milliseconds) after a local adjust, so the app can keep its
             applied-delay tracker in sync.
     """
@@ -173,6 +200,7 @@ async def keyboard_loop(
     shortcuts: dict[str, tuple[str | None, Callable[[], Awaitable[None] | None]]] = {
         # Letter keys
         " ": ("space", handler.toggle_play_pause),
+        "o": ("stop", lambda: handler.send_media_command(MediaCommand.STOP)),
         "m": ("mute", handler.toggle_player_mute),
         "g": ("switch", lambda: handler.send_media_command(MediaCommand.SWITCH)),
         "r": ("repeat", handler.cycle_repeat),
@@ -182,6 +210,9 @@ async def keyboard_loop(
         # Delay adjustment
         ",": ("delay-", lambda: handler.adjust_delay(-10)),
         ".": ("delay+", lambda: handler.adjust_delay(10)),
+        # Seek
+        "<": ("seek-back", lambda: handler.seek_relative(-10_000)),
+        ">": ("seek-forward", lambda: handler.seek_relative(10_000)),
         # Group volume/mute (uppercase M matched before lowercase fallback)
         "M": ("group-mute", handler.toggle_group_mute),
         # Arrow keys
@@ -208,7 +239,7 @@ async def keyboard_loop(
         """Read keys on a daemon thread and forward them to the event loop."""
         while not stop_reader.is_set():
             try:
-                key = readchar.readkey()
+                key = read_key()
             except KeyboardInterrupt:
                 key = "\x03"
             except Exception:  # noqa: BLE001
@@ -237,6 +268,14 @@ async def keyboard_loop(
             except (asyncio.CancelledError, KeyboardInterrupt):
                 request_shutdown()
                 break
+
+            if key.startswith("\x1b[<"):
+                click = _SGR_LEFT_PRESS.fullmatch(key)
+                if click is not None:
+                    position_ms = ui.progress_position_at(int(click[1]) - 1, int(click[2]) - 1)
+                    if position_ms is not None:
+                        await handler.seek_absolute(position_ms)
+                continue
 
             if key == "\x03":
                 request_shutdown()

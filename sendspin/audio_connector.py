@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import queue
 import threading
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from aiosendspin.models.core import StreamStartMessage
-from aiosendspin.models.types import AudioCodec, ClientStateType
+from aiosendspin.models.types import AudioCodec
 
 from sendspin.audio import AudioPlayer
 from sendspin.audio_devices import AudioDevice
@@ -50,13 +51,6 @@ class _SetVolumeWorkItem:
 
 
 @dataclass(slots=True)
-class _DelayChangeWorkItem:
-    """Delay change notification for the synchronous audio worker."""
-
-    delta_us: int
-
-
-@dataclass(slots=True)
 class _StopWorkItem:
     """Stop signal for the synchronous audio worker."""
 
@@ -67,12 +61,7 @@ class _CloseStreamWorkItem:
 
 
 type _AudioWorkItem = (
-    _ChunkWorkItem
-    | _ClearWorkItem
-    | _SetVolumeWorkItem
-    | _DelayChangeWorkItem
-    | _StopWorkItem
-    | _CloseStreamWorkItem
+    _ChunkWorkItem | _ClearWorkItem | _SetVolumeWorkItem | _StopWorkItem | _CloseStreamWorkItem
 )
 
 
@@ -135,10 +124,6 @@ class _AudioSyncWorker:
         """Clear queued audio and close the stream to release the audio device."""
         self._enqueue(_CloseStreamWorkItem())
 
-    def notify_delay_change(self, delta_us: int) -> None:
-        """Notify the worker that static delay changed."""
-        self._enqueue(_DelayChangeWorkItem(delta_us=delta_us))
-
     def set_volume(self, volume: int, *, muted: bool) -> None:
         """Update software volume and forward to worker if enabled."""
         if self._use_software_volume:
@@ -200,15 +185,20 @@ class _AudioSyncWorker:
         flac_decoder: FlacDecoder | None = None
         software_volume = self._initial_volume
         software_muted = self._initial_muted
+        # Chunks received while draining, processed before newer queue items.
+        pending_chunks: collections.deque[_ChunkWorkItem] = collections.deque()
 
         if self._use_software_volume:
             player.set_volume(software_volume, muted=software_muted)
 
         while True:
-            try:
-                item = queue_obj.get()
-            except Exception:
-                break
+            if pending_chunks:
+                item: _AudioWorkItem = pending_chunks.popleft()
+            else:
+                try:
+                    item = queue_obj.get()
+                except Exception:
+                    break
 
             item_type = type(item)
 
@@ -224,10 +214,6 @@ class _AudioSyncWorker:
                 current_format = None  # force set_format() when next track begins
                 continue
 
-            if item_type is _DelayChangeWorkItem:
-                player.apply_delay_change(cast(_DelayChangeWorkItem, item).delta_us)
-                continue
-
             if item_type is _SetVolumeWorkItem:
                 if self._use_software_volume:
                     volume_item = cast(_SetVolumeWorkItem, item)
@@ -238,10 +224,11 @@ class _AudioSyncWorker:
 
             chunk_item = cast(_ChunkWorkItem, item)
             fmt = chunk_item.fmt
-            if current_format != fmt:
+            if current_format is None or current_format.pcm_format != fmt.pcm_format:
                 # Format changed: drain old-format audio before switching
                 # to prevent pitch shift from old PCM played at new sample rate.
-                buffered_chunks: list[_ChunkWorkItem] = [chunk_item]
+                pending_chunks.appendleft(chunk_item)
+                player.start_output()
                 drained = player.is_drained()
                 deadline = time.monotonic() + 60.0
                 close_requested = False
@@ -263,7 +250,7 @@ class _AudioSyncWorker:
                             close_requested = True
                         else:
                             player.clear()
-                        buffered_chunks.clear()
+                        pending_chunks.clear()
                         drained = True
                         break
                     if drain_type is _SetVolumeWorkItem:
@@ -272,11 +259,7 @@ class _AudioSyncWorker:
                         software_muted = vol.muted
                         player.set_volume(software_volume, muted=software_muted)
                         continue
-                    if drain_type is _DelayChangeWorkItem:
-                        player.apply_delay_change(cast(_DelayChangeWorkItem, drain_item).delta_us)
-                        continue
-                    # Buffer incoming new-format chunks during drain
-                    buffered_chunks.append(cast(_ChunkWorkItem, drain_item))
+                    pending_chunks.append(cast(_ChunkWorkItem, drain_item))
                     drained = player.is_drained()
 
                 if not drained:
@@ -288,9 +271,20 @@ class _AudioSyncWorker:
                     continue
 
                 current_format = fmt
+                flac_decoder = None
                 player.set_format(fmt, device=self._audio_device)
 
-                if fmt.codec == AudioCodec.FLAC:
+                if self._use_software_volume:
+                    player.set_volume(software_volume, muted=software_muted)
+                continue
+
+            if current_format != fmt:
+                current_format = fmt
+                flac_decoder = None
+
+            payload = chunk_item.audio_data
+            if fmt.codec == AudioCodec.FLAC:
+                if flac_decoder is None:
                     flac_decoder = FlacDecoder(fmt)
                     pcm_format = fmt.pcm_format
                     logger.info(
@@ -299,27 +293,6 @@ class _AudioSyncWorker:
                         pcm_format.bit_depth,
                         pcm_format.channels,
                     )
-                else:
-                    flac_decoder = None
-
-                if self._use_software_volume:
-                    player.set_volume(software_volume, muted=software_muted)
-
-                # Process buffered new-format chunks
-                for buffered in buffered_chunks:
-                    payload = buffered.audio_data
-                    if fmt.codec == AudioCodec.FLAC:
-                        assert flac_decoder is not None
-                        payload = flac_decoder.decode(payload)
-                        if not payload:
-                            continue
-                    player.submit(buffered.server_timestamp_us, payload)
-                continue
-
-            payload = chunk_item.audio_data
-            if fmt.codec == AudioCodec.FLAC:
-                if flac_decoder is None:
-                    flac_decoder = FlacDecoder(fmt)
                 payload = flac_decoder.decode(payload)
                 if not payload:
                     continue
@@ -350,6 +323,7 @@ class AudioStreamHandler:
         on_format_change: Callable[[str | None, int, int, int], None] | None = None,
         on_volume_change: Callable[[int, bool], None] | None = None,
         volume_controller: VolumeController | None = None,
+        max_volume: int = 100,
     ) -> None:
         """Initialize the audio stream handler.
 
@@ -361,7 +335,9 @@ class AudioStreamHandler:
             on_format_change: Callback for format changes (codec, sample_rate, bit_depth, channels).
             on_volume_change: Callback for volume changes.
             volume_controller: Optional external volume controller backend.
+            max_volume: Output volume (1-100) that logical 100% maps to.
         """
+        self._max_volume = max_volume
         self._audio_device = audio_device
         self._volume = volume
         self._muted = muted
@@ -379,6 +355,8 @@ class AudioStreamHandler:
         self._client_unsubscribers: list[Callable[[], None]] = []
 
         self._volume_controller: VolumeController | None = volume_controller
+        self._pending_external_volume: tuple[int, bool] | None = None
+        self._external_volume_task: asyncio.Task[None] | None = None
         self._chunks_dropping = False
 
     @property
@@ -391,21 +369,34 @@ class AudioStreamHandler:
         """Current logical muted state (what the server/user sees)."""
         return self._muted
 
+    def _to_output_volume(self, logical: int) -> int:
+        """Scale a logical (server-facing) volume to the output volume."""
+        return round(logical * self._max_volume / 100)
+
+    def _to_logical_volume(self, output: int) -> int:
+        """Scale an output volume back to the logical (server-facing) volume."""
+        return min(100, round(output * 100 / self._max_volume))
+
     async def read_initial_volume(self) -> None:
         """Read the effective initial volume state.
 
-        When an external volume backend is active, reads its logical volume/mute
-        state. Otherwise the constructor values are used as-is.
+        When an external volume backend is active, reads its output volume/mute
+        state, and applies it in the background, capped at the maximum volume,
+        when the backend can't read the device or the output is above the
+        maximum. Otherwise the constructor values are used as-is.
         """
         if self._volume_controller is None:
             return
 
-        self._volume, self._muted = await self._volume_controller.get_state()
+        output_volume, self._muted = await self._volume_controller.get_state()
+        self._volume = self._to_logical_volume(output_volume)
+        if not self._volume_controller.reads_device_state or output_volume > self._max_volume:
+            self.set_volume(self._volume, muted=self._muted)
 
     async def start_volume_monitor(self) -> None:
         """Start external volume monitoring if applicable."""
         if self._volume_controller is not None:
-            await self._volume_controller.start_monitoring(self._publish_volume_state)
+            await self._volume_controller.start_monitoring(self._on_external_volume_change)
 
     @property
     def uses_external_volume_controller(self) -> bool:
@@ -424,18 +415,36 @@ class AudioStreamHandler:
             muted: Muted state.
         """
         if self._volume_controller is not None:
-            create_task(self._set_external_volume(volume, muted=muted))
+            self._pending_external_volume = (volume, muted)
+            if self._external_volume_task is None or self._external_volume_task.done():
+                self._external_volume_task = create_task(self._apply_external_volume())
             return
 
         if self._audio_worker is not None:
-            self._audio_worker.set_volume(volume, muted=muted)
+            self._audio_worker.set_volume(self._to_output_volume(volume), muted=muted)
 
         self._publish_volume_state(volume, muted)
 
-    async def _set_external_volume(self, volume: int, *, muted: bool) -> None:
-        """Apply volume through the external controller and update logical state."""
+    async def _apply_external_volume(self) -> None:
+        """Apply the latest requested volume through the external controller, one at a time."""
         assert self._volume_controller is not None
-        await self._volume_controller.set_state(volume, muted=muted)
+        while self._pending_external_volume is not None:
+            volume, muted = self._pending_external_volume
+            self._pending_external_volume = None
+            try:
+                await self._volume_controller.set_state(self._to_output_volume(volume), muted=muted)
+            except Exception:
+                logger.exception("Failed to set external volume to %d", volume)
+                continue
+            self._publish_volume_state(volume, muted)
+
+    def _on_external_volume_change(self, output_volume: int, muted: bool) -> None:
+        """Handle an externally observed output volume change."""
+        # Keep the current volume when the output matches it, since scaling back may round off.
+        if output_volume == self._to_output_volume(self._volume):
+            volume = self._volume
+        else:
+            volume = self._to_logical_volume(output_volume)
         self._publish_volume_state(volume, muted)
 
     def _publish_volume_state(self, volume: int, muted: bool) -> None:
@@ -454,7 +463,7 @@ class AudioStreamHandler:
         if self._client is not None and self._client.connected:
             create_task(
                 self._client.send_player_state(
-                    state=ClientStateType.SYNCHRONIZED,
+                    available=True,
                     volume=self._volume,
                     muted=self._muted,
                 )
@@ -486,7 +495,7 @@ class AudioStreamHandler:
             self._audio_worker = _AudioSyncWorker(
                 audio_device=self._audio_device,
                 use_software_volume=not self.uses_external_volume_controller,
-                volume=self._volume,
+                volume=self._to_output_volume(self._volume),
                 muted=self._muted,
             )
 
@@ -499,12 +508,6 @@ class AudioStreamHandler:
         if not self._audio_worker.is_running():
             raise RuntimeError("Audio worker failed to start")
 
-    def notify_delay_change(self, delta_us: int) -> None:
-        """Notify the audio worker that static delay changed."""
-        worker = self._audio_worker
-        if worker is not None and worker.is_running():
-            worker.notify_delay_change(delta_us)
-
     def _clear_audio_worker(self) -> None:
         """Clear worker queue when worker is available."""
         worker = self._audio_worker
@@ -512,7 +515,11 @@ class AudioStreamHandler:
             worker.clear()
 
     def _on_audio_chunk(
-        self, server_timestamp_us: int, audio_data: bytes | bytearray, fmt: AudioFormat
+        self,
+        server_timestamp_us: int,
+        audio_data: bytes | bytearray,
+        fmt: AudioFormat,
+        send_ahead_us: int,
     ) -> None:
         """Handle incoming audio chunks by enqueueing them to the sync worker."""
         worker = self._audio_worker
@@ -594,5 +601,8 @@ class AudioStreamHandler:
         self.detach_client()
         await self.handle_disconnect()
 
+        if self._external_volume_task is not None:
+            # Let a queued volume reach the controller, bounded for a stuck backend.
+            await asyncio.wait({self._external_volume_task}, timeout=10)
         if self._volume_controller is not None:
             await self._volume_controller.stop_monitoring()

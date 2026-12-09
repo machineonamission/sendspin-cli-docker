@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import ctypes
 import logging
 import queue
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,6 +38,12 @@ if TYPE_CHECKING:
     from aiosendspin.client import AudioFormat, PCMFormat
 
 logger = logging.getLogger(__name__)
+
+
+def _init_com() -> None:
+    # PortAudio's WASAPI backend needs COM on the thread that starts the stream.
+    if sys.platform == "win32":
+        ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
 
 
 class AudioTimeInfo(Protocol):
@@ -89,9 +97,10 @@ class AudioPlayer:
     Attributes:
         _compute_client_time: Function that converts server timestamps to client
             timestamps (monotonic time), accounting for clock drift, offset,
-            and static delay.
+            and output delay.
         _compute_server_time: Function that converts client timestamps (monotonic
-            loop time) to server timestamps (inverse of _compute_client_time).
+            loop time) to server timestamps, accounting for clock drift, offset,
+            and output delay (inverse of _compute_client_time).
     """
 
     _compute_client_time: Callable[[int], int]
@@ -151,10 +160,10 @@ class AudioPlayer:
         Args:
             compute_client_time: Function that converts server timestamps to client
                 timestamps (monotonic clock time), accounting for clock drift, offset,
-                and static delay.
+                and output delay.
             compute_server_time: Function that converts client timestamps (monotonic
-                clock time) to server timestamps. Pure clock-domain conversion
-                without static delay adjustment.
+                clock time) to server timestamps, accounting for clock drift,
+                offset, and output delay as the inverse of compute_client_time.
             now_us: Function returning current monotonic time in microseconds.
                 Must be in the same clock domain as compute_client_time.
                 Defaults to time.monotonic().
@@ -173,7 +182,7 @@ class AudioPlayer:
         self._closed = False
         self._stream_started = False
         self._stream_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="sendspin-audio"
+            max_workers=1, thread_name_prefix="sendspin-audio", initializer=_init_com
         )
         self._first_real_chunk = True  # Flag to initialize timing from first chunk
 
@@ -242,9 +251,6 @@ class AudioPlayer:
         self._callback_time_total_us: int = 0  # Total callback time for averaging
         self._callback_count: int = 0  # Number of callbacks for averaging
 
-        # Thread-safe flag for deferred operations (audio thread → main thread)
-        self._clear_requested: bool = False
-
     def set_format(self, audio_format: AudioFormat, device: AudioDevice) -> None:
         """Configure the audio output format.
 
@@ -253,12 +259,12 @@ class AudioPlayer:
             device: Audio device to use.
         """
         pcm_format = audio_format.pcm_format
-        self._format = pcm_format
         self._close_stream()
-
-        # Reset state on format change
-        self._stream_started = False
-        self._first_real_chunk = True
+        # Wait for queued stream operations, so no old callback runs against the reset below.
+        self._stream_executor.submit(lambda: None).result()
+        # The new stream has its own DAC timing, so schedule its start like a fresh stream.
+        self.clear()
+        self._format = pcm_format
 
         # Low latency settings for accurate playback (chunks arrive 5+ seconds early)
         self._stream = sounddevice.RawOutputStream(
@@ -303,20 +309,6 @@ class AudioPlayer:
         self._volume = max(0, min(100, volume))
         self._muted = muted
 
-    def apply_delay_change(self, delta_us: int) -> None:
-        """Adjust playback timing after a static delay change.
-
-        Offsets the server timestamp cursor so the sync correction mechanism
-        gradually speeds up or slows down playback to match the new delay.
-        This avoids clearing the audio buffer (which the server won't resend).
-
-        Args:
-            delta_us: Delay change in microseconds (positive = delay increased,
-                audio should play earlier, cursor shifts back).
-        """
-        if self._server_ts_cursor_us > 0:
-            self._server_ts_cursor_us -= delta_us
-
     def is_drained(self) -> bool:
         """Return True when the internal audio queue is empty.
 
@@ -356,9 +348,6 @@ class AudioPlayer:
         """Drop all queued audio chunks."""
         if self._closed:
             return
-        # Clear deferred operation flag
-        self._clear_requested = False
-
         # Stop the audio stream (but don't close it) to release ALSA device
         # This allows the device to transition to 'closed' state when paused.
         # The stream restarts when new chunks arrive in submit().
@@ -431,18 +420,27 @@ class AudioPlayer:
         bytes_needed = frames * self._format.frame_size
         output_buffer = memoryview(outdata).cast("B")
 
-        if status:
-            # Detect underflow and request re-anchor (processed by main thread)
-            if status.input_underflow or status.output_underflow:
-                logger.warning("Audio underflow detected; requesting re-anchor")
-                self._clear_requested = True
-                # Fill buffer with silence and return early to avoid glitches
-                self._fill_silence(output_buffer, 0, bytes_needed)
-                return
+        underflow = status.input_underflow or status.output_underflow
+        if status and not underflow:
             logger.debug("Audio callback status: %s", status)
 
         # Capture exact DAC output time and update playback position
         self._update_playback_position_from_dac(time)
+
+        # Skip queued audio whose play time passed during the underflow.
+        if underflow:
+            cursor_before_us = self._server_ts_cursor_us
+            if (
+                self._playback_state == PlaybackState.PLAYING
+                and self._last_known_playback_position_us > 0
+                and cursor_before_us > 0
+            ):
+                behind_us = self._last_known_playback_position_us - cursor_before_us
+                self._skip_input_frames(behind_us * self._format.sample_rate // 1_000_000)
+            logger.warning(
+                "Audio underflow detected; skipped %.1f ms of queued audio",
+                (self._server_ts_cursor_us - cursor_before_us) / 1000.0,
+            )
 
         # Reanchor: snap read cursor to DAC-derived server time so the
         # cursor tracks actual playback position, not bytes-read position.
@@ -1140,12 +1138,6 @@ class AudioPlayer:
         if self._closed:
             return
 
-        # Handle deferred operations from audio thread
-        if self._clear_requested:
-            self._clear_requested = False
-            self.clear()
-            logger.info("Cleared audio queue after underflow (deferred from audio thread)")
-
         if self._format is None:
             logger.debug("Audio format missing; dropping audio chunk")
             return
@@ -1276,20 +1268,22 @@ class AudioPlayer:
 
         # Start stream once we have enough buffer to avoid immediate underflow
         if (
-            not self._stream_started
-            and self._stream is not None
-            and (
-                self._queued_duration_us >= self._MIN_BUFFER_DURATION_US
-                or self._queue.qsize() >= self._MIN_CHUNKS_TO_START
-            )
+            self._queued_duration_us >= self._MIN_BUFFER_DURATION_US
+            or self._queue.qsize() >= self._MIN_CHUNKS_TO_START
         ):
-            self._stream_started = True
-            self._stream_executor.submit(self._call_stream, self._stream.start)
-            logger.info(
-                "Stream STARTED: %d chunks, %.2f seconds buffered",
-                self._queue.qsize(),
-                self._queued_duration_us / 1_000_000,
-            )
+            self.start_output()
+
+    def start_output(self) -> None:
+        """Start the output stream when audio is queued, even below the startup buffer."""
+        if self._stream_started or self._stream is None or self._queue.empty():
+            return
+        self._stream_started = True
+        self._stream_executor.submit(self._call_stream, self._stream.start)
+        logger.info(
+            "Stream STARTED: %d chunks, %.2f seconds buffered",
+            self._queue.qsize(),
+            self._queued_duration_us / 1_000_000,
+        )
 
     def _close_stream(self) -> None:
         """Close the audio output stream."""

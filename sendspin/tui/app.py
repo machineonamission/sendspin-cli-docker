@@ -7,22 +7,22 @@ import contextlib
 import logging
 import signal
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from aiosendspin.models.metadata import SessionUpdateMetadata
+    from aiosendspin.models.metadata import MetadataStatePayload
+    from aiosendspin.noise import ClientPairingStore, Identity
 
     from sendspin.volume_controller import VolumeController
 
-from aiohttp import ClientError
-from aiosendspin.client import SendspinClient
-from aiosendspin.models.artwork import ArtworkChannel, ClientHelloArtworkSupport
+from aiosendspin.client import PairingSupport, SendspinClient
+from aiosendspin.models.artwork import ArtworkChannel, ArtworkStatePayload
 from aiosendspin.models.core import (
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerCommandPayload,
-    ServerHelloPayload,
     ServerStatePayload,
     StreamStartMessage,
 )
@@ -34,6 +34,7 @@ from aiosendspin.models.player import (
 from aiosendspin.models.types import (
     ArtworkSource,
     MediaCommand,
+    PairAbortReason,
     PictureFormat,
     PlaybackStateType,
     PlayerCommand,
@@ -43,17 +44,23 @@ from aiosendspin.models.types import (
 )
 from aiosendspin.models.visualizer import (
     BeatTiming,
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     StreamStartVisualizer,
     VisualizerFrame,
+    VisualizerSpectrum,
+    VisualizerStatePayload,
 )
 from aiosendspin_mpris import MPRIS_AVAILABLE, SendspinMpris
 from PIL.Image import Image as PILImage
 
 from sendspin.artwork_connector import ArtworkHandler
 from sendspin.audio_connector import AudioStreamHandler
-from sendspin.audio_devices import AudioDevice, detect_supported_audio_formats
+from sendspin.audio_devices import (
+    AudioDevice,
+    detect_supported_audio_formats,
+    warn_if_no_required_format,
+)
+from sendspin.connections import RETRYABLE_CONNECTION_ERRORS
 from sendspin.discovery import DiscoveredServer, ServiceDiscovery
 from sendspin.hooks import run_hook
 from sendspin.settings import ClientSettings
@@ -67,7 +74,7 @@ from sendspin.tui.visualizer import (
     SPECTRUM_SCALE,
     PeakEvent,
 )
-from sendspin.utils import create_task, get_device_info
+from sendspin.utils import STABLE_CONNECTION_S, create_task, get_device_info
 from sendspin.visualizer_connector import BeatHandler, PeakHandler, VisualizerHandler
 
 logger = logging.getLogger(__name__)
@@ -84,6 +91,7 @@ class AppState:
     selected_server: DiscoveredServer | None = None
     playback_state: PlaybackStateType | None = None
     supported_commands: set[MediaCommand] = field(default_factory=set)
+    seek_max_ms: int | None = None
     volume: int | None = None
     muted: bool | None = None
     title: str | None = None
@@ -91,51 +99,48 @@ class AppState:
     album: str | None = None
     track_progress: int | None = None
     track_duration: int | None = None
+    playback_speed: int | None = None
     player_volume: int = 100
     player_muted: bool = False
     group_id: str | None = None
     repeat_mode: RepeatMode | None = None
     shuffle: bool | None = None
 
-    def update_metadata(self, metadata: SessionUpdateMetadata) -> bool:
-        """Merge new metadata into the state and report if anything changed."""
+    def update_metadata(self, metadata: MetadataStatePayload) -> bool:
+        """Replace the metadata state and report if anything changed.
+
+        The metadata object carries the full state, so an omitted field clears it.
+        """
+        progress = metadata.progress
+        new_values = {
+            "title": metadata.title,
+            "artist": metadata.artist,
+            "album": metadata.album,
+            "track_progress": progress.track_progress if progress is not None else None,
+            "track_duration": progress.track_duration if progress is not None else None,
+            "playback_speed": progress.playback_speed if progress is not None else None,
+        }
         changed = False
-
-        # Update simple metadata fields
-        for attr in ("title", "artist", "album"):
-            value = getattr(metadata, attr)
-            if not isinstance(value, UndefinedField) and getattr(self, attr) != value:
+        for attr, value in new_values.items():
+            if getattr(self, attr) != value:
                 setattr(self, attr, value)
                 changed = True
+        return changed
 
-        # Update repeat and shuffle
-        for attr in ("repeat_mode", "shuffle"):
-            # metadata uses "repeat" for the field name, state uses "repeat_mode"
-            meta_attr = "repeat" if attr == "repeat_mode" else attr
-            value = getattr(metadata, meta_attr)
-            if not isinstance(value, UndefinedField) and getattr(self, attr) != value:
-                setattr(self, attr, value)
+    def clear_metadata(self) -> bool:
+        """Clear all now-playing metadata and report whether anything changed."""
+        changed = False
+        for attr in (
+            "title",
+            "artist",
+            "album",
+            "track_progress",
+            "track_duration",
+            "playback_speed",
+        ):
+            if getattr(self, attr) is not None:
+                setattr(self, attr, None)
                 changed = True
-
-        # Update progress fields from nested progress object
-        if isinstance(metadata.progress, UndefinedField):
-            return changed
-
-        if metadata.progress is None:
-            # Clear progress fields
-            if self.track_progress is not None or self.track_duration is not None:
-                self.track_progress = None
-                self.track_duration = None
-                changed = True
-        else:
-            # Update from nested progress object
-            if self.track_progress != metadata.progress.track_progress:
-                self.track_progress = metadata.progress.track_progress
-                changed = True
-            if self.track_duration != metadata.progress.track_duration:
-                self.track_duration = metadata.progress.track_duration
-                changed = True
-
         return changed
 
     def describe(self) -> str:
@@ -175,15 +180,18 @@ class ConnectionManager:
         self._max_backoff = max_backoff
         self._last_attempted_url = ""
         self._pending_server: DiscoveredServer | None = None  # URL set by user for server switch
+        self._switch_requested = asyncio.Event()
 
     def set_pending_server(self, server: DiscoveredServer) -> None:
         """Set a pending server for server switch."""
         self._pending_server = server
+        self._switch_requested.set()
 
     def consume_pending_server(self) -> DiscoveredServer | None:
         """Get and clear the pending server if set."""
         server = self._pending_server
         self._pending_server = None
+        self._switch_requested.clear()
         return server
 
     def set_last_attempted_url(self, url: str) -> None:
@@ -220,10 +228,42 @@ class ConnectionManager:
         """Increase the backoff duration for the next retry."""
         self._error_backoff = min(self._error_backoff * 2, self._max_backoff)
 
-    async def handle_error_backoff(self, ui: SendspinUI) -> None:
-        """Sleep for error backoff duration."""
+    async def handle_error_backoff(self, ui: SendspinUI) -> bool:
+        """Wait out the error backoff unless a server switch is requested, and return whether a server appeared on mDNS."""
         ui.add_event(f"Connection error, retrying in {self._error_backoff:.0f}s...")
-        await asyncio.sleep(self._error_backoff)
+        wait = asyncio.create_task(self._wait_out_error_backoff())
+        switch = asyncio.create_task(self._switch_requested.wait())
+        try:
+            await asyncio.wait([wait, switch], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            wait.cancel()
+            switch.cancel()
+        return wait.done() and wait.result()
+
+    async def _wait_out_error_backoff(self) -> bool:
+        if self._discovery.get_servers():
+            await asyncio.sleep(self._error_backoff)
+            return False
+        try:
+            await asyncio.wait_for(self._discovery.wait_for_server(), self._error_backoff)
+        except TimeoutError:
+            return False
+        return True
+
+    async def handle_short_connection(self, ui: SendspinUI, uptime: float) -> None:
+        """Wait out the error backoff after a short connection, unless a server switch is pending."""
+        if self._pending_server is not None:
+            return
+        logger.warning(
+            "Connection closed %.1fs after connecting, retrying in %.0fs. "
+            "Another player with the same client id may be connected.",
+            uptime,
+            self._error_backoff,
+        )
+        ui.set_disconnected(f"Connection closed, retrying in {self._error_backoff:.0f}s...")
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._switch_requested.wait(), self._error_backoff)
+        self.increase_backoff()
 
     async def discover_server(self) -> DiscoveredServer:
         """Wait for server to reappear on the network."""
@@ -235,15 +275,18 @@ class AppArgs:
     """Configuration for the Sendspin application."""
 
     audio_device: AudioDevice
-    client_id: str
+    identity: Identity
+    pairing_store: ClientPairingStore
     client_name: str
     settings: ClientSettings
     url: str | None = None
     url_from_settings: bool = False
-    static_delay_ms: float | None = None
+    output_delay_ms: float | None = None
     use_mpris: bool = True
     preferred_format: SupportedAudioFormat | None = None
+    force_preferred_format: bool = False
     volume_controller: VolumeController | None = None
+    max_volume: int = 100
     hook_start: str | None = None
     hook_stop: str | None = None
     manufacturer: str | None = None
@@ -276,10 +319,10 @@ class SendspinApp:
         self._visualizer_enabled: bool = args.settings.visualizer
         # Probe terminal graphics support before Rich Live takes the tty.
         self._supports_artwork: bool = detect_artwork_support()
-        # Currently-applied static delay in milliseconds, mirroring
-        # `SendspinClient.static_delay_ms`. Tracked separately from settings
+        # Currently-applied output delay in milliseconds, mirroring
+        # `SendspinClient.output_delay_ms`. Tracked separately from settings
         # because CLI overrides aren't persisted to settings, so
-        # `settings.static_delay_ms` can lag the value actually given to the client.
+        # `settings.output_delay_ms` can lag the value actually given to the client.
         self._applied_delay_ms: float = 0.0
         interfaces = [args.interface] if args.interface else None
         self._discovery = ServiceDiscovery(interfaces=interfaces)
@@ -289,27 +332,35 @@ class SendspinApp:
         self._listener_unsubscribes: list[Callable[[], None]] = []
 
     @staticmethod
-    def _build_artwork_support() -> ClientHelloArtworkSupport:
-        """Build artwork support payload for client/hello (artwork@v1)."""
-        return ClientHelloArtworkSupport(
+    def _build_artwork_state() -> ArtworkStatePayload:
+        """Build the artwork channels requested via client/state (artwork@v1)."""
+        return ArtworkStatePayload(
             channels=[
                 ArtworkChannel(
                     source=ArtworkSource.ALBUM,
                     format=PictureFormat.PNG,
-                    media_width=128,
-                    media_height=128,
+                    width=128,
+                    height=128,
                 ),
-            ],
+            ]
         )
 
     @staticmethod
     def _build_visualizer_support() -> ClientHelloVisualizerSupport:
         """Build visualizer support payload for client/hello (visualizer@v1)."""
-        return ClientHelloVisualizerSupport(
-            buffer_capacity=65536,
-            types=["loudness", "spectrum", "beat", "peak", "f_peak", "pitch"],
+        return ClientHelloVisualizerSupport(buffer_capacity=65536)
+
+    def _build_visualizer_state(self) -> VisualizerStatePayload:
+        """Build the visualizer stream configuration requested in client/state.
+
+        A disabled visualizer requests no types, so it can be toggled without reconnecting.
+        """
+        if not self._visualizer_enabled:
+            return VisualizerStatePayload(types=[], rate_max=30)
+        return VisualizerStatePayload(
+            types=["loudness", "spectrum", "beat", "peak", "f_peak"],
             rate_max=30,
-            spectrum=ClientHelloVisualizerSpectrum(
+            spectrum=VisualizerSpectrum(
                 n_disp_bins=SPECTRUM_N_BINS,
                 scale=SPECTRUM_SCALE,
                 f_min=SPECTRUM_F_MIN,
@@ -318,25 +369,23 @@ class SendspinApp:
         )
 
     def _create_client(self) -> SendspinClient:
-        """Create a new SendspinClient with roles based on current visualizer state."""
+        """Create a new SendspinClient with the roles this TUI supports."""
         args = self._args
-        roles = [Roles.CONTROLLER, Roles.PLAYER, Roles.METADATA, Roles.COLOR]
-        visualizer_support = None
-        if self._visualizer_enabled:
-            visualizer_support = self._build_visualizer_support()
-            roles.append(Roles.VISUALIZER)
+        roles = [Roles.CONTROLLER, Roles.PLAYER, Roles.METADATA, Roles.COLOR, Roles.VISUALIZER]
 
-        artwork_support: ClientHelloArtworkSupport | None = None
+        artwork_state: ArtworkStatePayload | None = None
         if self._supports_artwork:
-            artwork_support = self._build_artwork_support()
+            artwork_state = self._build_artwork_state()
             roles.append(Roles.ARTWORK)
 
         assert self._audio_handler is not None
 
         return SendspinClient(
-            client_id=args.client_id,
+            identity=args.identity,
             client_name=args.client_name,
             roles=roles,
+            pairing_store=args.pairing_store,
+            pairing_support=self._build_pairing_support(),
             device_info=get_device_info(
                 manufacturer=args.manufacturer,
                 product_name=args.product_name,
@@ -344,15 +393,31 @@ class SendspinApp:
             player_support=ClientHelloPlayerSupport(
                 supported_formats=self._supported_formats,
                 buffer_capacity=32_000_000,
-                supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             ),
-            visualizer_support=visualizer_support,
-            artwork_support=artwork_support,
-            static_delay_ms=self._applied_delay_ms,
-            state_supported_commands=[PlayerCommand.SET_STATIC_DELAY],
+            visualizer_support=self._build_visualizer_support(),
+            visualizer_state=self._build_visualizer_state(),
+            artwork_state=artwork_state,
+            output_delay_ms=self._applied_delay_ms,
+            state_supported_commands=[
+                PlayerCommand.VOLUME,
+                PlayerCommand.MUTE,
+                PlayerCommand.SET_OUTPUT_DELAY,
+            ],
             initial_volume=self._audio_handler.volume,
             initial_muted=self._audio_handler.muted,
         )
+
+    def _build_pairing_support(self) -> PairingSupport:
+        """Build pairing-code out-channels wired into the Rich UI."""
+        return PairingSupport(
+            pairing_code_display=self._show_pairing_code,
+            offer_static_pairing_code=True,
+        )
+
+    async def _show_pairing_code(self, pairing_code: str | None, *, grouped: str | None) -> None:
+        """Render (or clear) the derived dynamic pairing code in the UI."""
+        if self._ui is not None:
+            self._ui.show_pairing_code(grouped)
 
     def _attach_client(self) -> None:
         """Attach listeners, audio handler, visualizer, and MPRIS to the current client."""
@@ -365,33 +430,33 @@ class SendspinApp:
             self._client.add_controller_state_listener(self._handle_server_state),
             self._client.add_server_command_listener(self._handle_server_command),
             self._client.add_color_listener(self._handle_color_update),
-            self._client.add_server_hello_listener(self._handle_server_hello),
+            self._client.add_pairing_abort_listener(self._handle_pairing_abort),
         ]
         self._audio_handler.attach_client(self._client)
 
         if self._ui is not None:
             self._ui.set_visualizer_enabled(self._visualizer_enabled)
 
-        if self._visualizer_enabled:
-            self._visualizer_handler = VisualizerHandler(
-                on_frame=self._handle_visualizer_frame,
-            )
-            self._visualizer_handler.attach_client(self._client)
-            self._beat_handler = BeatHandler(
-                on_beat=self._handle_beat,
-                on_schedule=self._handle_beat_schedule,
-            )
-            self._beat_handler.attach_client(self._client)
-            self._peak_handler = PeakHandler(
-                on_peak=self._handle_peak,
-                on_schedule=self._handle_peak_schedule,
-            )
-            self._peak_handler.attach_client(self._client)
-            self._listener_unsubscribes.append(
-                self._client.add_stream_start_listener(self._handle_stream_start)
-            )
-            if self._ui is not None:
-                self._ui.set_server_clock(self._server_now_us)
+        self._visualizer_handler = VisualizerHandler(
+            on_frame=self._handle_visualizer_frame,
+        )
+        self._visualizer_handler.attach_client(self._client)
+        self._beat_handler = BeatHandler(
+            on_beat=self._handle_beat,
+            on_schedule=self._handle_beat_schedule,
+        )
+        self._beat_handler.attach_client(self._client)
+        self._peak_handler = PeakHandler(
+            on_peak=self._handle_peak,
+            on_schedule=self._handle_peak_schedule,
+        )
+        self._peak_handler.attach_client(self._client)
+        self._listener_unsubscribes.append(
+            self._client.add_stream_start_listener(self._handle_stream_start)
+        )
+        if self._ui is not None:
+            self._ui.set_server_clock(self._server_now_us)
+            self._ui.set_track_position_source(self._client.current_track_position)
 
         if self._supports_artwork:
             self._artwork_handler = ArtworkHandler(
@@ -426,6 +491,7 @@ class SendspinApp:
             self._peak_handler = None
         if self._ui is not None:
             self._ui.set_server_clock(None)
+            self._ui.set_track_position_source(None)
             self._ui.set_visualizer_types(frozenset())
 
         if self._artwork_handler is not None:
@@ -459,11 +525,11 @@ class SendspinApp:
             main_task.cancel()
 
         try:
-            # CLI arg overrides settings for static delay
+            # CLI arg overrides settings for output delay
             delay = (
-                args.static_delay_ms
-                if args.static_delay_ms is not None
-                else self._settings.static_delay_ms
+                args.output_delay_ms
+                if args.output_delay_ms is not None
+                else self._settings.output_delay_ms
             )
             self._applied_delay_ms = max(0.0, min(5000.0, delay))
 
@@ -475,6 +541,7 @@ class SendspinApp:
                 on_format_change=self._handle_format_change,
                 on_volume_change=self._on_volume_change,
                 volume_controller=args.volume_controller,
+                max_volume=args.max_volume,
             )
             await self._audio_handler.read_initial_volume()
 
@@ -483,9 +550,12 @@ class SendspinApp:
 
             # Detect supported audio formats for the output device
             supported_formats = detect_supported_audio_formats(args.audio_device)
-            if args.preferred_format is not None:
+            if args.preferred_format is not None and args.force_preferred_format:
+                supported_formats = [args.preferred_format]
+            elif args.preferred_format is not None:
                 supported_formats = [f for f in supported_formats if f != args.preferred_format]
                 supported_formats.insert(0, args.preferred_format)
+            warn_if_no_required_format(supported_formats)
             self._supported_formats = supported_formats
 
             self._client = self._create_client()
@@ -502,7 +572,7 @@ class SendspinApp:
                 on_color_mode_change=self._persist_color_mode,
             )
             self._ui.start()
-            self._ui.add_event(f"Using client ID: {args.client_id}")
+            self._ui.add_event(f"Using client ID: {args.identity.peer_id}")
             self._ui.add_event(f"Using audio device: {args.audio_device.name}")
 
             await self._discovery.start()
@@ -554,7 +624,7 @@ class SendspinApp:
                     return 0
                 except ServerSwitchRequested:
                     pass  # New server already set in state, fall through to connection loop
-                except (TimeoutError, OSError, ClientError):
+                except RETRYABLE_CONNECTION_ERRORS:
                     self._state.selected_server = None
                     self._ui.add_event("Last server unavailable, searching...")
 
@@ -607,11 +677,15 @@ class SendspinApp:
         assert self._ui is not None
 
         logger.info(message)
+        # The client rejects group commands until a server sends its controller state again.
+        self._state.supported_commands = set()
+        self._ui.set_can_seek(False)
         self._ui.add_event(message)
         self._ui.set_disconnected(message)
         if self._visualizer_handler:
             self._visualizer_handler.reset()
         self._clear_visualizer_timelines()
+        self._ui.set_visualizer_types(frozenset())
         await self._audio_handler.handle_disconnect()
 
     async def _connect_cancellable(self, url: str) -> None:
@@ -631,17 +705,23 @@ class SendspinApp:
             await self._connect_task
         except asyncio.CancelledError:
             # Check if cancelled due to server switch
-            pending = self._connection_manager.consume_pending_server()
-            if pending:
-                self._state.selected_server = pending
-                self._connection_manager.reset_backoff()
-                if self._ui:
-                    self._ui.add_event(f"Switching to {pending.url}...")
-                    self._ui.set_disconnected(f"Switching to {pending.url}...")
+            if self._switch_to_pending_server():
                 raise ServerSwitchRequested from None
             raise
         finally:
             self._connect_task = None
+
+    def _switch_to_pending_server(self) -> bool:
+        """Select the server picked in the server selector, if any, and reset the backoff."""
+        pending = self._connection_manager.consume_pending_server()
+        if pending is None:
+            return False
+        self._state.selected_server = pending
+        self._connection_manager.reset_backoff()
+        if self._ui:
+            self._ui.add_event(f"Switching to {pending.url}...")
+            self._ui.set_disconnected(f"Switching to {pending.url}...")
+        return True
 
     def _cancel_connect(self) -> bool:
         """Cancel any in-progress connection attempt.
@@ -689,9 +769,9 @@ class SendspinApp:
                         continue
                     ui.add_event(f"Connected to {url}")
                     ui.set_connected(url)
-                    manager.reset_backoff()
                     manager.set_last_attempted_url(url)
                     self._settings.update(last_server_url=url)
+                connected_at = time.monotonic()
 
                 # Wait for disconnect
                 disconnect_event: asyncio.Event = asyncio.Event()
@@ -699,18 +779,19 @@ class SendspinApp:
                 unsubscribe = self._client.add_disconnect_listener(disconnect_event.set)
                 await disconnect_event.wait()
                 unsubscribe()
+                uptime = time.monotonic() - connected_at
 
                 # Connection dropped
                 await self._handle_disconnect("Connection lost")
 
-                # Check for pending URL from server selection first
-                pending_server = manager.consume_pending_server()
-                if pending_server:
-                    self._state.selected_server = pending_server
-                    url = pending_server.url
+                if uptime < STABLE_CONNECTION_S:
+                    await manager.handle_short_connection(ui, uptime)
+                else:
                     manager.reset_backoff()
-                    ui.add_event(f"Switching to {url}...")
-                    ui.set_disconnected(f"Switching to {url}...")
+
+                # Check for pending URL from server selection first
+                if self._switch_to_pending_server():
+                    url = self._state.selected_server.url
                     continue
 
                 # If URL was provided via --url, reconnect directly without mDNS
@@ -735,22 +816,27 @@ class SendspinApp:
                 ui.add_event(f"Reconnecting to {url}...")
                 ui.set_disconnected(f"Reconnecting to {url}...")
 
-            except (TimeoutError, OSError, ClientError) as e:
-                # Network-related errors - log cleanly
+            except RETRYABLE_CONNECTION_ERRORS as e:
+                # Connection errors - log cleanly
                 logger.debug(
                     "Connection error (%s), retrying in %.0fs",
                     type(e).__name__,
                     manager.get_error_backoff(),
                 )
 
-                await manager.handle_error_backoff(ui)
+                server_appeared = await manager.handle_error_backoff(ui)
+
+                if self._switch_to_pending_server():
+                    url = self._state.selected_server.url
+                    continue
 
                 # Check if URL changed while sleeping
-                if servers := discovery.get_servers():
-                    current_url = servers[0].url
-                    new_url, _ = manager.update_backoff_and_url(current_url)
-                    if new_url:
-                        url = new_url
+                servers = discovery.get_servers()
+                new_url, _ = manager.update_backoff_and_url(servers[0].url if servers else None)
+                if new_url:
+                    url = new_url
+                elif server_appeared:
+                    manager.reset_backoff()
             except Exception:
                 # Unexpected errors - log with full traceback
                 logger.exception("Unexpected error")
@@ -788,12 +874,20 @@ class SendspinApp:
         assert self._client is not None
         await self._client.disconnect()
 
-    def _handle_metadata_update(self, payload: ServerStatePayload) -> None:
+    def _handle_metadata_update(self, payload: ServerStatePayload | None) -> None:
         """Handle server/state messages with metadata."""
         assert self._ui is not None
         state = self._state
         ui = self._ui
-        if payload.metadata is None or not state.update_metadata(payload.metadata):
+        if payload is None:
+            # The metadata role was removed, so drop the stale now-playing
+            # fields instead of leaving the previous track on screen.
+            changed = state.clear_metadata()
+        elif isinstance(payload.metadata, UndefinedField):
+            return
+        else:
+            changed = state.update_metadata(payload.metadata)
+        if not changed:
             return
 
         with ui.batch_update():
@@ -803,7 +897,6 @@ class SendspinApp:
                 album=state.album,
             )
             ui.set_progress(state.track_progress, state.track_duration)
-            ui.set_repeat_shuffle(state.repeat_mode, state.shuffle)
         ui.add_event(state.describe())
 
     def _clear_visualizer_timelines(self) -> None:
@@ -816,16 +909,22 @@ class SendspinApp:
             self._ui.clear_beats()
             self._ui.clear_peaks()
 
-    def _handle_color_update(self, payload: ServerStatePayload) -> None:
+    def _handle_color_update(self, payload: ServerStatePayload | None) -> None:
         """Forward a color@v1 palette payload to the UI."""
         assert self._ui is not None
+        if payload is None:
+            # The color role was removed, so revert to the unthemed palette.
+            self._ui.update_palette(None)
+            return
+        if isinstance(payload.color, UndefinedField):
+            return
         self._ui.update_palette(payload.color)
 
     def _persist_color_mode(self, mode: ColorMode) -> None:
         """Persist the user's color theme choice."""
         self._settings.update(color_mode=mode.value)
 
-    def _handle_group_update(self, payload: GroupUpdateServerPayload) -> None:
+    def _handle_group_update(self, payload: GroupUpdatePayload) -> None:
         """Handle group update messages."""
         assert self._ui is not None
         state = self._state
@@ -850,16 +949,30 @@ class SendspinApp:
                 if changed and payload.playback_state != PlaybackStateType.PLAYING:
                     self._clear_visualizer_timelines()
 
-    def _handle_server_state(self, payload: ServerStatePayload) -> None:
+    def _handle_server_state(self, payload: ServerStatePayload | None) -> None:
         """Handle server/state messages with controller state."""
         assert self._ui is not None
         state = self._state
         ui = self._ui
-        if not payload.controller:
+        if payload is None:
+            # The controller role was removed, so drop its commands and group state.
+            state.supported_commands = set()
+            state.volume = None
+            state.muted = None
+            state.repeat_mode = None
+            state.shuffle = None
+            with ui.batch_update():
+                ui.set_volume(None, muted=None)
+                ui.set_repeat_shuffle(None, None)
+                ui.set_can_seek(False)
+            return
+        if isinstance(payload.controller, UndefinedField):
             return
 
         controller = payload.controller
         state.supported_commands = set(controller.supported_commands)
+        ui.set_can_seek(MediaCommand.SEEK_RELATIVE in state.supported_commands)
+        state.seek_max_ms = controller.seek_max_ms
 
         volume_changed = controller.volume != state.volume
         mute_changed = controller.muted != state.muted
@@ -873,6 +986,11 @@ class SendspinApp:
 
         if volume_changed or mute_changed:
             ui.set_volume(state.volume, muted=state.muted)
+
+        if controller.repeat != state.repeat_mode or controller.shuffle != state.shuffle:
+            state.repeat_mode = controller.repeat
+            state.shuffle = controller.shuffle
+            ui.set_repeat_shuffle(state.repeat_mode, state.shuffle)
 
     def _handle_server_command(self, payload: ServerCommandPayload) -> None:
         """Handle server/command messages for player volume/mute control."""
@@ -892,21 +1010,15 @@ class SendspinApp:
                 "Server muted player" if player_cmd.mute else "Server unmuted player"
             )
         elif (
-            player_cmd.command == PlayerCommand.SET_STATIC_DELAY
-            and player_cmd.static_delay_ms is not None
+            player_cmd.command == PlayerCommand.SET_OUTPUT_DELAY
+            and player_cmd.output_delay_ms is not None
         ):
-            # Client library already applied the delay change;
-            # notify audio worker so sync correction adjusts timing gradually
             assert self._client is not None
-            assert self._audio_handler is not None
-            new_delay_ms = self._client.static_delay_ms
-            delta_us = int((new_delay_ms - self._applied_delay_ms) * 1000)
-            if delta_us != 0:
-                self._audio_handler.notify_delay_change(delta_us)
+            new_delay_ms = self._client.output_delay_ms
             self._applied_delay_ms = new_delay_ms
             self._ui.set_delay(new_delay_ms)
-            self._settings.update(static_delay_ms=new_delay_ms)
-            self._ui.add_event(f"Server set delay: {player_cmd.static_delay_ms}ms")
+            self._settings.update(output_delay_ms=new_delay_ms)
+            self._ui.add_event(f"Server set delay: {player_cmd.output_delay_ms}ms")
 
     def _handle_format_change(
         self, codec: str | None, sample_rate: int, bit_depth: int, channels: int
@@ -916,61 +1028,45 @@ class SendspinApp:
         self._ui.set_audio_format(codec, sample_rate, bit_depth, channels)
 
     def _set_applied_delay(self, delay_ms: float) -> None:
-        """Mirror the locally-applied static delay so SET_STATIC_DELAY deltas stay correct."""
+        """Mirror the locally-applied output delay so a rebuilt client keeps it."""
         self._applied_delay_ms = delay_ms
 
     async def _toggle_visualizer(self) -> None:
-        """Toggle the visualizer on/off, reconnecting with updated roles."""
+        """Toggle the visualizer on/off by changing the types requested in client/state."""
         assert self._ui is not None
+        assert self._client is not None
 
         self._visualizer_enabled = not self._visualizer_enabled
         self._settings.update(visualizer=self._visualizer_enabled)
+        if not self._visualizer_enabled:
+            if self._visualizer_handler:
+                self._visualizer_handler.reset()
+            self._clear_visualizer_timelines()
         self._ui.set_visualizer_enabled(self._visualizer_enabled)
-
-        old_client = self._client
-        self._detach_client()  # detach from old (still self._client)
-
-        self._client = self._create_client()
-        self._attach_client()  # attach to new self._client
-
-        if old_client is not None:
-            # Reuse server-switch mechanism so the connection loop treats the
-            # client swap as a reconnect (prevents CancelledError propagation
-            # when a connect is in-flight).
-            if self._state.selected_server:
-                self._connection_manager.set_pending_server(self._state.selected_server)
-            if not self._cancel_connect():
-                await old_client.disconnect()
+        # The server answers with a stream/start carrying the new types while a stream runs.
+        await self._client.set_visualizer_state(self._build_visualizer_state())
 
     def _server_now_us(self) -> int:
         """Current time in the server clock the beat and peak strips are drawn against.
 
         Strip events carry server-clock timestamps, so the strip's "now" must be
-        in the same domain. This is the inverse of ``compute_play_time``, so an
-        event lands on the playhead cell exactly when it becomes audible.
+        in the same domain. It cancels the output delay ``compute_server_time`` adds,
+        so an event lands on the playhead cell exactly when it becomes audible.
         """
         assert self._client is not None
-        return self._client.compute_server_time(self._client.now_us())
+        delay_us = round(self._client.output_delay_ms * 1_000)
+        return self._client.compute_server_time(self._client.now_us() - delay_us)
 
-    def _handle_server_hello(self, payload: ServerHelloPayload) -> None:
-        """Hide the visualizer panel when the server didn't activate visualizer@v1."""
-        if not self._visualizer_enabled:
-            return
-        if Roles.VISUALIZER.value in payload.active_roles:
-            return
-        logger.warning(
-            "Server did not activate %s (active_roles=%s); hiding the visualizer panel.",
-            Roles.VISUALIZER.value,
-            payload.active_roles,
-        )
+    def _handle_pairing_abort(self, reason: PairAbortReason) -> None:
+        """Surface a non-closing pairing abort (e.g. a mismatched code) to the user."""
         if self._ui is not None:
-            self._ui.set_visualizer_enabled(False)
+            self._ui.add_event(f"Pairing failed: {reason.value}")
 
     def _handle_stream_start(self, message: StreamStartMessage) -> None:
         """Record which visualizer types the server negotiated for this stream."""
-        if self._ui is None:
-            return
         config = message.payload.visualizer
+        if self._ui is None or config is None:
+            return
         types = (
             frozenset(config.types) if isinstance(config, StreamStartVisualizer) else frozenset()
         )
@@ -990,7 +1086,6 @@ class SendspinApp:
             self._ui.set_visualizer_frame(
                 frame.spectrum,
                 frame.loudness,
-                frame.pitch_midi_q88,
                 frame.f_peak_freq,
             )
 
@@ -1031,7 +1126,7 @@ class SendspinApp:
                 server_id=server_info.server_id if server_info else None,
                 server_name=server_info.name if server_info else None,
                 server_url=server.url if server else None,
-                client_id=self._args.client_id,
+                client_id=self._args.identity.peer_id,
                 client_name=self._args.client_name,
             )
         )

@@ -8,15 +8,58 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from aiosendspin.server import SendspinServer
+from aiosendspin.noise import InMemoryServerPairingStore, UnpairedApproval
+from aiosendspin.server import (
+    ClientConnectedEvent,
+    ClientDisconnectedEvent,
+    SendspinEvent,
+    SendspinServer,
+)
+
+from sendspin.utils import create_task
+
+
+class PartyPairingStore(InMemoryServerPairingStore):
+    """Pairing store that approves every client for unpaired playback.
+
+    A party admits anyone who opens the page, so no operator approves clients.
+    """
+
+    async def unpaired_approval(self, client_id: str) -> UnpairedApproval | None:
+        """Return the stored approval, or a new approval for any other client."""
+        return await super().unpaired_approval(client_id) or UnpairedApproval(client_id)
 
 
 class SendspinPlayerServer(SendspinServer):
     """SendspinServer that serves an embedded web player at /."""
 
-    def __init__(self, *, total_listeners: Synchronized[int] | None = None, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        *,
+        total_listeners: Synchronized[int] | None = None,
+        allow_unencrypted: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        # aiosendspin refuses an unencrypted client whose id the store already approves.
+        pairing_store = InMemoryServerPairingStore() if allow_unencrypted else PartyPairingStore()
+        super().__init__(pairing_store=pairing_store, allow_unencrypted=allow_unencrypted, **kwargs)
         self._total_listeners = total_listeners
+        if allow_unencrypted:
+            self.add_event_listener(self._trust_encrypted_clients_while_connected)
+
+    def _trust_encrypted_clients_while_connected(
+        self, server: SendspinServer, event: SendspinEvent
+    ) -> None:
+        if isinstance(event, ClientDisconnectedEvent):
+            # Forget disconnected clients so the store doesn't grow with every visitor.
+            create_task(self.revoke_unpaired(event.client_id))
+            return
+        if not isinstance(event, ClientConnectedEvent):
+            return
+        client = self.get_client(event.client_id)
+        if client is not None and client.connection is not None and client.connection.is_encrypted:
+            # Not eager, so the approval refresh runs once the connection is bound to the client.
+            create_task(self.approve_unpaired(event.client_id), eager_start=False)
 
     def _create_web_application(self) -> web.Application:
         """Create web app with embedded player and static file serving."""

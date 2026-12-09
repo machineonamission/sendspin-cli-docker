@@ -4,7 +4,10 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
-from aiosendspin.models.types import PlayerCommand
+import pytest
+from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.types import AudioCodec, PlayerCommand
+from aiosendspin.noise import Identity, InMemoryClientPairingStore
 
 from sendspin.daemon.daemon import DaemonArgs, SendspinDaemon
 from sendspin.settings import ClientSettings
@@ -15,15 +18,15 @@ class _FakeAudioHandler:
         self.volume = volume
         self.muted = muted
         self.calls: list[tuple[int, bool]] = []
-        self.delay_changes: list[int] = []
+        self.disconnects = 0
 
     def set_volume(self, volume: int, *, muted: bool) -> None:
         self.calls.append((volume, muted))
         self.volume = volume
         self.muted = muted
 
-    def notify_delay_change(self, delta_us: int) -> None:
-        self.delay_changes.append(delta_us)
+    async def handle_disconnect(self) -> None:
+        self.disconnects += 1
 
 
 def _make_daemon(tmp_path: Path, *, settings_volume: int, settings_muted: bool) -> SendspinDaemon:
@@ -34,7 +37,8 @@ def _make_daemon(tmp_path: Path, *, settings_volume: int, settings_muted: bool) 
     )
     args = DaemonArgs(
         audio_device=SimpleNamespace(index=0, name="Fake Device"),
-        client_id="test-client",
+        identity=Identity.generate(),
+        pairing_store=InMemoryClientPairingStore(),
         client_name="Test Client",
         settings=settings,
         use_mpris=False,
@@ -68,26 +72,20 @@ def test_mute_command_uses_audio_handler_volume_state_for_external_volume(tmp_pa
     assert daemon._audio_handler.calls == [(53, True)]
 
 
-def test_set_static_delay_uses_applied_tracker_for_delta(tmp_path: Path) -> None:
-    """Sync delta is computed from `_static_delay_ms`, not stale settings.
-
-    Reproduces the CLI-override case: settings stays at 0 while the client was
-    initialized to 500 from `--static-delay-ms`. A server-initiated delay change
-    to 200 must produce delta = -300ms (200 - 500), not -200ms (200 - 0).
-    """
+def test_set_output_delay_updates_applied_tracker(tmp_path: Path) -> None:
     daemon = _make_daemon(tmp_path, settings_volume=25, settings_muted=False)
     daemon._audio_handler = _FakeAudioHandler(volume=25, muted=False)
-    daemon._static_delay_ms = 500.0
+    daemon._output_delay_ms = 500.0
     # aiosendspin auto-applies before the callback fires, so the client already
     # reports the new value.
-    daemon._client = SimpleNamespace(static_delay_ms=200.0)  # type: ignore[assignment]
+    daemon._client = SimpleNamespace(output_delay_ms=200.0)  # type: ignore[assignment]
 
     payload = SimpleNamespace(
         player=SimpleNamespace(
-            command=PlayerCommand.SET_STATIC_DELAY,
+            command=PlayerCommand.SET_OUTPUT_DELAY,
             volume=None,
             mute=None,
-            static_delay_ms=200,
+            output_delay_ms=200,
         )
     )
 
@@ -97,6 +95,59 @@ def test_set_static_delay_uses_applied_tracker_for_delta(tmp_path: Path) -> None
 
     asyncio.run(run())
 
-    assert daemon._audio_handler.delay_changes == [-300_000]
-    assert daemon._static_delay_ms == 200.0
-    assert daemon._settings.static_delay_ms == 200.0
+    assert daemon._output_delay_ms == 200.0
+    assert daemon._settings.output_delay_ms == 200.0
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [(None, "legacy-server"), ("current-server", "current-server")],
+)
+def test_last_playback_server_is_seeded_from_settings(
+    tmp_path: Path, stored: str | None, expected: str
+) -> None:
+    """The settings value moves into the pairing store, without overwriting a newer one."""
+    daemon = _make_daemon(tmp_path, settings_volume=25, settings_muted=False)
+    daemon._settings.last_played_server_id = "legacy-server"
+    store = daemon._args.pairing_store
+
+    async def run() -> str | None:
+        if stored is not None:
+            await store.set_last_playback_server_id(stored)
+        await daemon._seed_last_playback_server()
+        return await store.get_last_playback_server_id()
+
+    assert asyncio.run(run()) == expected
+
+
+_FLAC_96K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=96000, bit_depth=24)
+_PCM_48K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=48000, bit_depth=16)
+_PCM_44K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=44100, bit_depth=16)
+
+
+@pytest.mark.parametrize(
+    ("force", "expected"),
+    [(True, [_PCM_48K]), (False, [_PCM_48K, _FLAC_96K, _PCM_44K])],
+)
+def test_create_client_advertises_preferred_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    force: bool,
+    expected: list[SupportedAudioFormat],
+) -> None:
+    daemon = _make_daemon(tmp_path, settings_volume=25, settings_muted=False)
+    daemon._args.preferred_format = _PCM_48K
+    daemon._args.force_preferred_format = force
+    daemon._audio_handler = _FakeAudioHandler(volume=25, muted=False)
+    monkeypatch.setattr(
+        "sendspin.daemon.daemon.detect_supported_audio_formats",
+        lambda _device: [_FLAC_96K, _PCM_48K, _PCM_44K],
+    )
+    created: dict[str, object] = {}
+    monkeypatch.setattr(
+        "sendspin.daemon.daemon.SendspinClient", lambda **kwargs: created.update(kwargs)
+    )
+
+    daemon._create_client()
+
+    assert created["player_support"].supported_formats == expected

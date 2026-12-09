@@ -10,12 +10,12 @@ import re
 import signal
 import socket
 import sys
-import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import qrcode
+from aiosendspin.noise import Identity
 from aiosendspin.server import (
     ClientAddedEvent,
     ClientRemovedEvent,
@@ -23,7 +23,7 @@ from aiosendspin.server import (
     SendspinServer,
     SendspinGroup,
 )
-from aiosendspin.server.push_stream import PushStream
+from aiosendspin.server.push_stream import PushStream, StreamStoppedError
 
 from sendspin.utils import create_task
 
@@ -83,6 +83,7 @@ class ServeConfig:
     port: int = 8927
     name: str = "Sendspin Server"
     clients: list[str] | None = None
+    allow_unencrypted: bool = False
 
 
 def _windows_exception_handler(loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
@@ -107,6 +108,9 @@ async def _stream_audio(stream: PushStream, source: AudioSource) -> None:
             stream.prepare_audio(pcm_chunk, source.format)
             await stream.commit_audio()
             await stream.sleep_to_limit_buffer(max_buffer_us=5_000_000)
+    except StreamStoppedError:
+        # aiosendspin stops the stream when the group's last player leaves.
+        pass
     finally:
         stream.stop()
 
@@ -116,16 +120,15 @@ async def run_server(config: ServeConfig) -> int:
     event_loop = asyncio.get_event_loop()
 
     # On Windows, suppress ConnectionResetError during client disconnect
-    # Background: https://github.com/Sendspin/sendspin-cli/pull/26
+    # Background: https://github.com/Sendspin/sendspin-python-cli/pull/26
     if sys.platform == "win32":
         event_loop.set_exception_handler(_windows_exception_handler)
 
-    server_id = f"sendspin-cli-{uuid.uuid4().hex[:8]}"
-
     server = SendspinPlayerServer(
         loop=event_loop,
-        server_id=server_id,
+        identity=Identity.generate(),
         server_name=config.name,
+        allow_unencrypted=config.allow_unencrypted,
     )
 
     client_connected = asyncio.Event()
@@ -258,6 +261,8 @@ async def run_server(config: ServeConfig) -> int:
                 play_media_task = create_task(_stream_audio(stream, audio_source))
                 await play_media_task
                 consecutive_errors = 0
+                if not active_group.clients:
+                    active_group = None
             except asyncio.CancelledError:
                 pass
             except FileNotFoundError as e:
@@ -299,5 +304,6 @@ async def run_server_multi(config: ServeConfig, *, workers: int, log_level: str)
         name=config.name,
         workers=workers,
         log_level=log_level,
+        allow_unencrypted=config.allow_unencrypted,
     )
     return await coordinator.run()

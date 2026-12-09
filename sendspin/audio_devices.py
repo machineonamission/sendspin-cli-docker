@@ -80,6 +80,38 @@ def query_devices() -> list[AudioDevice]:
     return result
 
 
+@dataclass(slots=True)
+class InputDevice:
+    """Represents an audio input (capture) device."""
+
+    index: int
+    name: str
+    input_channels: int
+    sample_rate: float
+    is_default: bool
+
+
+def query_input_devices() -> list[InputDevice]:
+    """Query all available audio input (capture) devices."""
+    devices = sounddevice.query_devices()
+    default_input = int(sounddevice.default.device[0])
+
+    result: list[InputDevice] = []
+    for i in range(len(devices)):
+        dev = devices[i]
+        if dev["max_input_channels"] > 0:
+            result.append(
+                InputDevice(
+                    index=i,
+                    name=str(dev["name"]),
+                    input_channels=int(dev["max_input_channels"]),
+                    sample_rate=float(dev["default_samplerate"]),
+                    is_default=(i == default_input),
+                )
+            )
+    return result
+
+
 def _check_format(device: AudioDevice, rate: int, channels: int, dtype: str) -> bool:
     """Check if a specific audio format is supported by the device."""
     try:
@@ -90,18 +122,15 @@ def _check_format(device: AudioDevice, rate: int, channels: int, dtype: str) -> 
             dtype=dtype,
         )
         return True
-    except sounddevice.PortAudioError:
+    except (sounddevice.PortAudioError, ValueError):
+        # sounddevice raises ValueError when the name matches no PortAudio device.
         return False
 
 
 def detect_supported_audio_formats(
     device: AudioDevice,
 ) -> list[SupportedAudioFormat]:
-    """Detect supported audio formats by testing dimensions independently.
-
-    Tests sample rates, bit depths, and channels separately then creates the
-    cartesian product. This assumes that if individual dimensions work, their
-    combinations will too (valid for PulseAudio/PipeWire which handle conversion).
+    """Detect supported audio formats by testing each combination.
 
     Returns formats for both PCM (raw) and FLAC (compressed) codecs. FLAC formats
     are preferred and listed first since they reduce bandwidth. FLAC decoding is
@@ -117,36 +146,25 @@ def detect_supported_audio_formats(
     bit_depths = [24, 16]
     channel_counts = [2, 1]
 
-    # Test each dimension independently
-    supported_rates = [r for r in sample_rates if _check_format(device, r, 2, "int16")]
-    supported_depths = [
-        d for d in bit_depths if _check_format(device, 48000, 2, SOUNDDEVICE_DTYPE_MAP[d])
+    supported_combinations = [
+        (rate, depth, channels)
+        for depth in bit_depths
+        for rate in sample_rates
+        for channels in channel_counts
+        if _check_format(device, rate, channels, SOUNDDEVICE_DTYPE_MAP[depth])
     ]
-    supported_channels = [c for c in channel_counts if _check_format(device, 48000, c, "int16")]
 
     # Build formats for both FLAC (preferred) and PCM
     # FLAC is preferred as it reduces bandwidth while maintaining lossless quality
     supported: list[SupportedAudioFormat] = []
 
-    # Add FLAC formats first (preferred)
-    for depth in supported_depths:
-        for rate in supported_rates:
-            for ch in supported_channels:
-                supported.append(
-                    SupportedAudioFormat(
-                        codec=AudioCodec.FLAC, channels=ch, sample_rate=rate, bit_depth=depth
-                    )
+    for codec in (AudioCodec.FLAC, AudioCodec.PCM):
+        for rate, depth, channels in supported_combinations:
+            supported.append(
+                SupportedAudioFormat(
+                    codec=codec, channels=channels, sample_rate=rate, bit_depth=depth
                 )
-
-    # Add PCM formats as fallback
-    for depth in supported_depths:
-        for rate in supported_rates:
-            for ch in supported_channels:
-                supported.append(
-                    SupportedAudioFormat(
-                        codec=AudioCodec.PCM, channels=ch, sample_rate=rate, bit_depth=depth
-                    )
-                )
+            )
 
     if not supported:
         logger.warning("Could not detect supported formats, using safe defaults")
@@ -159,6 +177,29 @@ def detect_supported_audio_formats(
 
     logger.info("Detected %d supported audio formats (FLAC + PCM)", len(supported))
     return supported
+
+
+def _is_required_format(fmt: SupportedAudioFormat) -> bool:
+    """Return whether the Sendspin spec requires every server to produce this format."""
+    if fmt.sample_rate not in (44100, 48000) or fmt.channels not in (1, 2):
+        return False
+    if fmt.codec == AudioCodec.FLAC:
+        return fmt.bit_depth in (16, 24)
+    return fmt.codec == AudioCodec.PCM and fmt.bit_depth == 16
+
+
+def warn_if_no_required_format(formats: list[SupportedAudioFormat]) -> None:
+    """Log a warning when no format in the list is one every server must support."""
+    if any(_is_required_format(fmt) for fmt in formats):
+        return
+    logger.warning(
+        "None of the advertised audio formats (%s) is one every Sendspin server supports, "
+        "so some servers may send no audio. Every server supports flac at 16 or 24 bit "
+        "and pcm at 16 bit, at 44100 or 48000 Hz with 1 or 2 channels",
+        ", ".join(
+            f"{fmt.codec.value}:{fmt.sample_rate}:{fmt.bit_depth}:{fmt.channels}" for fmt in formats
+        ),
+    )
 
 
 def parse_audio_format(format_str: str) -> SupportedAudioFormat:
@@ -215,8 +256,7 @@ def parse_audio_format(format_str: str) -> SupportedAudioFormat:
 def validate_audio_format(fmt: SupportedAudioFormat, device: AudioDevice) -> bool:
     """Validate that an audio format's PCM dimensions are supported by the device.
 
-    Checks sample rate, bit depth, and channel count independently against the
-    audio device (matching the approach used by detect_supported_audio_formats).
+    Checks the complete format against the audio device.
 
     Args:
         fmt: The audio format to validate.
@@ -268,6 +308,30 @@ def list_alsa_devices() -> list[tuple[str, str]]:
     return devices
 
 
+def list_openable_alsa_devices() -> list[tuple[str, str]]:
+    """List the ``aplay -L`` devices that PortAudio can open by name."""
+    return [
+        (name, description)
+        for name, description in list_alsa_devices()
+        if _try_alsa_device(name) is not None
+    ]
+
+
+def resolve_input_device(device_arg: str | None) -> InputDevice:
+    """Resolve an input device by index or name prefix."""
+    devices = query_input_devices()
+    if device_arg is None:
+        device = next((device for device in devices if device.is_default), None)
+    elif device_arg.isnumeric():
+        device = next((device for device in devices if device.index == int(device_arg)), None)
+    else:
+        device = next((device for device in devices if device.name.startswith(device_arg)), None)
+
+    if device is None:
+        raise ValueError(f"Audio input device '{device_arg or 'default'}' not found.")
+    return device
+
+
 def resolve_audio_device(device_arg: str | None) -> AudioDevice:
     """Resolve audio device from a CLI argument.
 
@@ -299,6 +363,12 @@ def resolve_audio_device(device_arg: str | None) -> AudioDevice:
         # On Linux, try opening as a raw ALSA device name (e.g. dmix plugin)
         if sys.platform.startswith("linux"):
             device = _try_alsa_device(device_arg)
+            if device is None and device_arg in {name for name, _ in list_alsa_devices()}:
+                raise ValueError(
+                    f"Audio device '{device_arg}' is in 'aplay -L' but not in PortAudio's "
+                    "device list, so it can't be opened. "
+                    "Use a numbered device from 'sendspin audio-devices list'."
+                )
 
         if device is None:
             raise ValueError(f"Audio device '{device_arg}' not found.")
@@ -310,23 +380,17 @@ def resolve_audio_device(device_arg: str | None) -> AudioDevice:
 def _try_alsa_device(name: str) -> AudioDevice | None:
     """Try to open a raw ALSA device by name.
 
-    This allows using ALSA plugin devices (dmix, plug, etc.) that are not
-    enumerated by PortAudio but can be opened by name. This is needed for
-    setups like dual mono where multiple clients share hardware via dmix.
+    This allows using ALSA names that PortAudio lists only inside a longer
+    device name, such as hw:1,0 for "USB Audio (hw:1,0)".
 
     Returns:
         An AudioDevice if the ALSA device could be opened, None otherwise.
     """
     try:
         sounddevice.check_output_settings(device=name)
-    except sounddevice.PortAudioError:
+    except (sounddevice.PortAudioError, ValueError):
+        # sounddevice raises ValueError for names that match no PortAudio device.
         return None
-    except ValueError:
-        # PortAudio doesn't recognize this device name (e.g. hw:CARD=...,DEV=...).
-        # Validate it exists in ALSA before accepting it with safe defaults.
-        alsa_names = {dev_name for dev_name, _ in list_alsa_devices()}
-        if name not in alsa_names:
-            return None
 
     # Try to query device info from PortAudio
     try:

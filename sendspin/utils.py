@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 import sys
+import uuid
 from collections.abc import Coroutine
 from importlib.metadata import version
 from pathlib import Path
@@ -12,12 +14,17 @@ from typing import Any, TypeVar
 
 from aiosendspin.models.core import DeviceInfo
 
+logger = logging.getLogger(__name__)
+
 _T = TypeVar("_T")
 
 # Check if eager_start is supported (Python 3.12+)
 _SUPPORTS_EAGER_START = sys.version_info >= (3, 12)
 
 TASKS: set[asyncio.Task[Any]] = set()
+
+# A connection that closes sooner than this counts as failed, so reconnecting backs off.
+STABLE_CONNECTION_S = 10.0
 
 
 def create_task(
@@ -60,9 +67,36 @@ def create_task(
 
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
-    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    task.add_done_callback(_log_task_exception)
 
     return task
+
+
+def _log_task_exception(task: asyncio.Task[Any]) -> None:
+    """Log a fire-and-forget background task failure instead of swallowing it.
+
+    Retrieving the exception suppresses "exception was never retrieved"
+    warnings, but the previous lambda then discarded it — every background
+    failure (hook/amixer/PulseAudio volume errors included) was invisible.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Background task %r failed", task.get_name(), exc_info=exc)
+
+
+def _detect_mac_address() -> str | None:
+    """Return a stable hardware MAC address, or None if only a synthesized one is available.
+
+    ``uuid.getnode()`` sets the multicast bit on the address it returns when it
+    couldn't find a real network interface MAC, falling back to a random value
+    instead; that's not a stable identifier, so treat it as unavailable.
+    """
+    node = uuid.getnode()
+    if (node >> 40) & 0x01:
+        return None
+    return ":".join(f"{(node >> (8 * i)) & 0xFF:02x}" for i in reversed(range(6)))
 
 
 def get_device_info(
@@ -120,4 +154,5 @@ def get_device_info(
         product_name=detected_product_name,
         manufacturer=manufacturer,
         software_version=software_version,
+        mac_address=_detect_mac_address(),
     )
